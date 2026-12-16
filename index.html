@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>MindMap Studio — Telegram Mini App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar: Telegram Account & Cloud Sync Status -->
+    <header class="topbar">
+      <div class="account-pill" id="accountPill">
+        <div class="avatar" id="userAvatar">TG</div>
+        <div class="account-meta">
+          <div class="account-name" id="userName">Telegram Аккаунт</div>
+          <div class="sync-status syncing" id="syncStatus">
+            <span class="status-dot"></span>
+            <span id="syncText">Подключение к облаку...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-ai" id="btnOpenAi" title="Создать карту через ИИ">
+          <span>✨ ИИ-карта</span>
+        </button>
+        <div class="view-switch" role="group" aria-label="Режим отображения">
+          <button class="switch-btn active" id="btnViewCanvas" data-view="canvas">Холст</button>
+          <button class="switch-btn" id="btnViewList" data-view="list">Список</button>
+          <button class="switch-btn" id="btnViewToday" data-view="today">День</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Plans Tabs & Overall Progress -->
+    <section class="subbar">
+      <div class="plans-scroll" id="plansBar"></div>
+      <div class="plan-controls">
+        <div class="progress-chip" id="progressChip" title="Общий прогресс по всем шагам карты">
+          <span class="progress-label" id="progressLabel">0%</span>
+          <div class="progress-mini-bar">
+            <div class="progress-mini-fill" id="progressFill"></div>
+          </div>
+        </div>
+        <button class="icon-btn" id="btnRenamePlan" title="Переименовать карту">✎</button>
+        <button class="icon-btn danger" id="btnDeletePlan" title="Удалить карту">✕</button>
+      </div>
+    </section>
+
+    <!-- Main Content Area -->
+    <main class="main-stage">
+      <!-- 1. Visual Interactive Mind Map Designer Canvas -->
+      <div class="canvas-viewport" id="canvasViewport">
+        <div class="canvas-grid"></div>
+        <div class="canvas-stage" id="canvasStage">
+          <svg class="connectors-layer" id="connectorsSvg"></svg>
+          <div class="nodes-layer" id="nodesLayer"></div>
+        </div>
+
+        <!-- Floating Canvas Toolbar -->
+        <div class="canvas-toolbar">
+          <button class="tool-btn" id="btnZoomOut" title="Уменьшить">−</button>
+          <span class="zoom-readout" id="zoomReadout">100%</span>
+          <button class="tool-btn" id="btnZoomIn" title="Увеличить">+</button>
+          <div class="tool-divider"></div>
+          <button class="tool-btn" id="btnCenterCanvas" title="Центрировать карту">⌖ Центр</button>
+          <button class="tool-btn" id="btnToggleCollapseAll" title="Свернуть или развернуть ветки">⊟ Ветки</button>
+        </div>
+      </div>
+
+      <!-- 2. Structured Checklist View (Synchronized with Canvas) -->
+      <div class="list-viewport hidden" id="listViewport">
+        <div class="list-container" id="listContainer"></div>
+      </div>
+
+      <div class="list-viewport hidden" id="todayViewport">
+        <div class="list-container" id="todayContainer"></div>
+      </div>
+
+      <!-- Node Inspector Drawer (Bottom Sheet on Mobile / Side Drawer on Desktop) -->
+      <aside class="inspector" id="inspectorDrawer">
+        <div class="inspector-handle" id="inspectorCloseArea">
+          <span class="handle-bar"></span>
+        </div>
+        <div class="inspector-body" id="inspectorBody"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Modal: Add / Edit Node -->
+  <div class="modal-overlay" id="nodeModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="nodeModalTitle">Редактировать узел</h3>
+        <button class="icon-btn" data-close="nodeModal">✕</button>
+      </div>
+      <div class="form-group">
+        <label for="fieldNodeTitle">Название узла</label>
+        <input type="text" id="fieldNodeTitle" placeholder="Например: База HTML и CSS" />
+      </div>
+      <div class="form-group">
+        <label>Цветовая тема ветки</label>
+        <div class="color-picker" id="colorPicker">
+          <button type="button" class="color-swatch active" data-color="emerald" style="--swatch:#10b981" title="Изумруд"></button>
+          <button type="button" class="color-swatch" data-color="sky" style="--swatch:#38bdf8" title="Небо"></button>
+          <button type="button" class="color-swatch" data-color="amber" style="--swatch:#f59e0b" title="Янтарь"></button>
+          <button type="button" class="color-swatch" data-color="violet" style="--swatch:#a78bfa" title="Фиолет"></button>
+          <button type="button" class="color-swatch" data-color="rose" style="--swatch:#fb7185" title="Коралл"></button>
+        </div>
+      </div>
+      <div class="form-group">
+        <label for="fieldNodeTag">Короткий тег</label>
+        <input type="text" id="fieldNodeTag" placeholder="Этап 1 / Навык / Продажи" />
+      </div>
+      <div class="form-group">
+        <label for="fieldNodeSummary">Суть этапа</label>
+        <textarea id="fieldNodeSummary" rows="2" placeholder="Что нужно получить на выходе..."></textarea>
+      </div>
+      <div class="form-group">
+        <label for="fieldNodeSteps">Чек-лист шагов (каждый с новой строки)</label>
+        <textarea id="fieldNodeSteps" rows="4" placeholder="Шаг 1&#10;Шаг 2&#10;Шаг 3"></textarea>
+      </div>
+      <div class="form-group">
+        <label for="fieldNodePitfall">Главная ловушка (опционально)</label>
+        <textarea id="fieldNodePitfall" rows="2" placeholder="Чего важно избежать на этом этапе..."></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="nodeModal">Отмена</button>
+        <button class="btn btn-primary" id="btnSaveNode">Сохранить в аккаунт</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create / Rename Map -->
+  <div class="modal-overlay" id="planModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="planModalTitle">Новая ментальная карта</h3>
+        <button class="icon-btn" data-close="planModal">✕</button>
+      </div>
+      <div class="form-group">
+        <label for="fieldPlanTitle">Название карты / проекта</label>
+        <input type="text" id="fieldPlanTitle" placeholder="Например: Запуск нишевого ИИ-генератора" />
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="planModal">Отмена</button>
+        <button class="btn btn-primary" id="btnSavePlan">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: AI Mind Map Generator -->
+  <div class="modal-overlay" id="aiModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>✨ Сгенерировать карту через ИИ</h3>
+        <button class="icon-btn" data-close="aiModal">✕</button>
+      </div>
+      <div class="form-group">
+        <label for="fieldAiGoal">1. Введи цель для новой ментальной карты</label>
+        <input type="text" id="fieldAiGoal" placeholder="Например: Выход на 10 клиентов по сайтам в Астане" />
+      </div>
+      <div class="form-group">
+        <button class="btn btn-primary full-width" id="btnCopyAiPrompt">📋 Скопировать промпт для нейросети</button>
+      </div>
+      <div class="form-group">
+        <label for="fieldAiJson">2. Вставь готовый JSON от ИИ сюда</label>
+        <textarea id="fieldAiJson" rows="5" placeholder='{"title": "...", "branches": [...]}'></textarea>
+      </div>
+      <div class="modal-foot spread">
+        <button class="btn" id="btnExportJson">Экспорт JSON</button>
+        <button class="btn btn-primary" id="btnImportJson">Построить карту</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm -->
+  <div class="modal-overlay" id="confirmModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Подтверждение</h3>
+        <button class="icon-btn" data-close="confirmModal">✕</button>
+      </div>
+      <p class="confirm-msg" id="confirmMsg"></p>
+      <div class="modal-foot">
+        <button class="btn" data-close="confirmModal">Отмена</button>
+        <button class="btn btn-danger" id="btnConfirmAction">Удалить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
