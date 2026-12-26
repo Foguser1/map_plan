@@ -360,6 +360,11 @@
   let currentView = "canvas"; // "canvas" | "list"
   const collapsedSet = new Set();
 
+  // Масштаб: порог отдаления 4,5%
+  const MIN_SCALE = 0.045;
+  const MAX_SCALE = 1.65;
+  const clampScale = (s) => Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
+
   // Canvas transform state
   const viewTransform = {
     x: 24,
@@ -428,7 +433,7 @@
   function applyCanvasTransform() {
     const stage = document.getElementById("canvasStage");
     stage.style.transform = `translate(${viewTransform.x}px, ${viewTransform.y}px) scale(${viewTransform.scale})`;
-    document.getElementById("zoomReadout").textContent = Math.round(viewTransform.scale * 100) + "%";
+    document.getElementById("zoomReadout").textContent = (viewTransform.scale * 100).toFixed(viewTransform.scale < 0.1 ? 1 : 0).replace(".", ",") + "%";
   }
 
   function centerCanvasView() {
@@ -757,6 +762,19 @@
   // --------------------------------------------------------------------------
   // 4. CANVAS PAN & ZOOM INTERACTIONS
   // --------------------------------------------------------------------------
+  // Масштаб вокруг точки (по умолчанию — центр области карты)
+  function zoomAt(factor, cx, cy) {
+    const rect = document.getElementById("canvasViewport").getBoundingClientRect();
+    const px = cx == null ? rect.width / 2 : cx - rect.left;
+    const py = cy == null ? rect.height / 2 : cy - rect.top;
+    const next = clampScale(viewTransform.scale * factor);
+    const k = next / viewTransform.scale;
+    viewTransform.x = px - (px - viewTransform.x) * k;
+    viewTransform.y = py - (py - viewTransform.y) * k;
+    viewTransform.scale = next;
+    applyCanvasTransform();
+  }
+
   function setupCanvasGestures() {
     const viewport = document.getElementById("canvasViewport");
 
@@ -791,9 +809,7 @@
 
     viewport.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.1 : -0.1;
-      viewTransform.scale = Math.min(1.65, Math.max(0.45, +(viewTransform.scale + delta).toFixed(2)));
-      applyCanvasTransform();
+      zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX, e.clientY);
     }, { passive: false });
 
     // Масштаб двумя пальцами
@@ -818,7 +834,7 @@
       if (touches.size !== 2 || !pinch) return;
       const t = two();
       const rect = viewport.getBoundingClientRect();
-      const scale = Math.min(1.65, Math.max(0.45, viewTransform.scale * (t.d / pinch)));
+      const scale = clampScale(viewTransform.scale * (t.d / pinch));
       const k = scale / viewTransform.scale;
       viewTransform.x = t.x - rect.left - (t.x - rect.left - viewTransform.x) * k;
       viewTransform.y = t.y - rect.top - (t.y - rect.top - viewTransform.y) * k;
@@ -832,15 +848,10 @@
       viewTransform.isDragging = false;
     });
 
-    document.getElementById("btnZoomIn").onclick = () => {
-      viewTransform.scale = Math.min(1.65, +(viewTransform.scale + 0.12).toFixed(2));
-      applyCanvasTransform();
-    };
+    document.getElementById("btnZoomIn").onclick = () => zoomAt(1.25);
+    document.getElementById("zoomReadout").onclick = () => { triggerHaptic("light"); zoomAt(1 / viewTransform.scale); };
 
-    document.getElementById("btnZoomOut").onclick = () => {
-      viewTransform.scale = Math.max(0.45, +(viewTransform.scale - 0.12).toFixed(2));
-      applyCanvasTransform();
-    };
+    document.getElementById("btnZoomOut").onclick = () => zoomAt(0.8);
 
     document.getElementById("btnCenterCanvas").onclick = () => {
       triggerHaptic("light");
@@ -1211,20 +1222,177 @@
 
   // Планер дня
   let dayOffset = 0;
+  const PRIO = { high: "Высокий", normal: "Обычный", low: "Низкий" };
+  const pad2 = (n) => String(n).padStart(2, "0");
   function dayDate(offset) {
     const d = new Date();
     d.setDate(d.getDate() + offset);
     return d;
   }
-  const dayKey = (d) => [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
+  const dayKey = (d) => [d.getFullYear(), pad2(d.getMonth() + 1), pad2(d.getDate())].join("-");
+
+  function endTime(start, dur) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(start || "");
+    if (!m || !dur) return "";
+    const t = (Number(m[1]) * 60 + Number(m[2]) + dur) % 1440;
+    return pad2(Math.floor(t / 60)) + ":" + pad2(t % 60);
+  }
+  function fmtDur(d) {
+    const h = Math.floor(d / 60), m = d % 60;
+    return (h ? h + " ч" : "") + (h && m ? " " : "") + (m ? m + " мин" : "");
+  }
+  // Приводит и старые задачи {text, done}, и новые к единому виду
+  function normTask(t) {
+    const dur = Math.round(Number(t.duration));
+    return {
+      id: t.id || makeId(),
+      title: String(t.title != null ? t.title : t.text || ""),
+      start: /^\d{1,2}:\d{2}$/.test(t.start || "") ? t.start : "",
+      duration: dur > 0 ? Math.min(1440, dur) : 0,
+      note: String(t.note || ""),
+      priority: PRIO[t.priority] ? t.priority : "normal",
+      done: !!t.done
+    };
+  }
+  function dayTasks(key) {
+    if (!state.days) state.days = {};
+    const list = (state.days[key] || []).map(normTask);
+    state.days[key] = list;
+    return list;
+  }
+
+  // --- карточка задачи (создание / редактирование / удаление)
+  let taskCtx = null;
+  const $ = (id) => document.getElementById(id);
+  function openTaskModal(key, id) {
+    const t = id ? dayTasks(key).find((x) => x.id === id) : null;
+    taskCtx = { key, id: t ? t.id : null };
+    $("taskModalTitle").textContent = t ? "Редактировать задачу" : "Новая задача";
+    $("fieldTaskTitle").value = t ? t.title : "";
+    $("fieldTaskStart").value = t ? t.start : "";
+    $("fieldTaskDuration").value = t && t.duration ? t.duration : "";
+    $("fieldTaskPriority").value = t ? t.priority : "normal";
+    $("fieldTaskNote").value = t ? t.note : "";
+    $("fieldTaskDone").checked = !!(t && t.done);
+    $("btnDeleteTask").style.display = t ? "" : "none";
+    openModal("taskModal");
+  }
+  function askRemoveTask(key, id) {
+    const t = dayTasks(key).find((x) => x.id === id);
+    if (!t) return;
+    openConfirm("Удалить задачу «" + t.title + "»?", () => {
+      state.days[key] = dayTasks(key).filter((x) => x.id !== id);
+      renderToday();
+      scheduleSave(state, true);
+      showToast("Задача удалена");
+    });
+  }
+  $("btnSaveTask").onclick = () => {
+    if (!taskCtx) return;
+    const title = $("fieldTaskTitle").value.trim();
+    if (!title) return showToast("Введи название задачи");
+    const data = {
+      title,
+      start: $("fieldTaskStart").value,
+      duration: $("fieldTaskDuration").value,
+      note: $("fieldTaskNote").value.trim(),
+      priority: $("fieldTaskPriority").value,
+      done: $("fieldTaskDone").checked
+    };
+    const list = dayTasks(taskCtx.key);
+    const cur = taskCtx.id && list.find((x) => x.id === taskCtx.id);
+    if (cur) Object.assign(cur, normTask(Object.assign({}, cur, data)));
+    else list.push(normTask(data));
+    closeModal("taskModal");
+    triggerHaptic("medium");
+    renderToday();
+    scheduleSave(state, true);
+    showToast("Сохранено");
+  };
+  $("btnDeleteTask").onclick = () => {
+    if (!taskCtx || !taskCtx.id) return;
+    closeModal("taskModal");
+    askRemoveTask(taskCtx.key, taskCtx.id);
+  };
+
+  // --- перетаскивание: pointer events, работает и пальцем, и мышью
+  function enableTaskDrag(ul, key) {
+    if (!ul) return;
+    const scroller = $("todayViewport");
+    ul.querySelectorAll("[data-drag]").forEach((handle) => {
+      handle.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        e.preventDefault();
+        try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+        const row = handle.closest(".task-row");
+        let y = e.clientY, raf = 0;
+        row.classList.add("dragging");
+        document.body.classList.add("is-dragging");
+        triggerHaptic("medium");
+
+        const reorder = () => {
+          const next = [...ul.querySelectorAll(".task-row:not(.dragging)")].find((r) => {
+            const b = r.getBoundingClientRect();
+            return y < b.top + b.height / 2;
+          });
+          if (next) { if (row.nextElementSibling !== next) ul.insertBefore(row, next); }
+          else if (ul.lastElementChild !== row) ul.appendChild(row);
+        };
+        const tick = () => {
+          const b = scroller.getBoundingClientRect();
+          if (y < b.top + 56) scroller.scrollTop -= 12;
+          else if (y > b.bottom - 56) scroller.scrollTop += 12;
+          reorder();
+          raf = requestAnimationFrame(tick);
+        };
+        const move = (ev) => { y = ev.clientY; };
+        const end = () => {
+          cancelAnimationFrame(raf);
+          window.removeEventListener("pointermove", move);
+          window.removeEventListener("pointerup", end);
+          window.removeEventListener("pointercancel", end);
+          document.body.classList.remove("is-dragging");
+          const order = [...ul.querySelectorAll(".task-row")].map((r) => r.dataset.id);
+          const list = dayTasks(key);
+          const byId = new Map(list.map((t) => [t.id, t]));
+          const sorted = order.map((id) => byId.get(id)).filter(Boolean);
+          if (sorted.length === list.length && order.some((id, i) => id !== list[i].id)) {
+            state.days[key] = sorted;
+            scheduleSave(state, true);
+            triggerHaptic("light");
+          }
+          renderToday();
+        };
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", end);
+        window.addEventListener("pointercancel", end);
+        tick();
+      });
+    });
+  }
 
   function renderToday() {
-    const box = document.getElementById("todayContainer");
+    const box = $("todayContainer");
     const date = dayDate(dayOffset);
     const key = dayKey(date);
-    if (!state.days) state.days = {};
-    const tasks = state.days[key] || [];
-    const overdue = dayOffset === 0 && Object.keys(state.days).some((k) => k < key && state.days[k].some((t) => !t.done));
+    const tasks = dayTasks(key);
+    const overdue = dayOffset === 0 && Object.keys(state.days).some((k) => k < key && (state.days[k] || []).some((t) => !t.done));
+
+    const rowHtml = (t) => {
+      const time = t.start ? t.start + (t.duration ? "–" + endTime(t.start, t.duration) : "") : "";
+      const meta = [time, t.duration ? fmtDur(t.duration) : ""].filter(Boolean).join(" · ");
+      return `
+        <li class="step-row task-row prio-${t.priority} ${t.done ? "checked" : ""}" data-id="${esc(t.id)}" title="Приоритет: ${PRIO[t.priority].toLowerCase()}">
+          <span class="drag-handle" data-drag title="Перетащить">⋮⋮</span>
+          <span class="step-checkbox" data-toggle>${t.done ? "✓" : ""}</span>
+          <div class="task-main">
+            <span class="step-text">${esc(t.title)}</span>
+            ${meta ? `<span class="task-meta">${esc(meta)}</span>` : ""}
+            ${t.note ? `<span class="task-note">${esc(t.note)}</span>` : ""}
+          </div>
+          <button class="icon-btn danger" data-remove title="Удалить">✕</button>
+        </li>`;
+    };
 
     box.innerHTML = `
       <div class="day-nav">
@@ -1233,55 +1401,58 @@
         <button class="btn" data-day="1">›</button>
       </div>
       <div class="day-add">
-        <input type="text" id="fieldTask" placeholder="Новая задача или цель" maxlength="300" />
-        <button class="btn btn-primary" id="btnAddTask">+</button>
+        <input type="text" id="fieldTask" placeholder="Быстро добавить задачу" maxlength="300" />
+        <button class="btn btn-primary" id="btnAddTask" title="Добавить">+</button>
       </div>
-      <p class="day-stat">Выполнено ${tasks.filter((t) => t.done).length} из ${tasks.length}</p>
-      <ul class="steps-list">${tasks.map((t, i) => `
-        <li class="step-row ${t.done ? "checked" : ""}" data-task="${i}">
-          <span class="step-checkbox">${t.done ? "✓" : ""}</span>
-          <span class="step-text">${esc(t.text)}</span>
-          <button class="icon-btn danger" data-remove="${i}">✕</button>
-        </li>`).join("")}</ul>
+      <button class="btn day-add-full" id="btnAddTaskFull">Задача с временем и заметкой</button>
+      <p class="day-stat">${tasks.length ? "Выполнено " + tasks.filter((t) => t.done).length + " из " + tasks.length : "На этот день задач пока нет"}</p>
+      <ul class="steps-list">${tasks.map(rowHtml).join("")}</ul>
       ${overdue ? `<button class="btn" id="btnCarry">Перенести невыполненное на сегодня</button>` : ""}
     `;
 
-    const commit = () => {
-      renderToday();
-      scheduleSave(state);
-    };
+    const commit = (immediate) => { renderToday(); scheduleSave(state, immediate); };
     box.querySelectorAll("[data-day]").forEach((b) => {
       b.onclick = () => { dayOffset += Number(b.dataset.day); renderToday(); };
     });
     const input = box.querySelector("#fieldTask");
     const add = () => {
-      const text = input.value.trim();
-      if (!text) return;
-      state.days[key] = [...tasks, { text, done: false }];
-      commit();
+      const title = input.value.trim();
+      if (!title) return;
+      tasks.push(normTask({ title }));
+      commit(true);
+      const f = $("fieldTask");
+      if (f) f.focus();
     };
     box.querySelector("#btnAddTask").onclick = add;
     input.onkeydown = (e) => { if (e.key === "Enter") add(); };
-    box.querySelectorAll("[data-task]").forEach((row) => {
+    box.querySelector("#btnAddTaskFull").onclick = () => openTaskModal(key, null);
+
+    box.querySelectorAll(".task-row").forEach((row) => {
       row.onclick = (e) => {
-        const i = Number(row.dataset.task);
-        if (e.target.closest("[data-remove]")) tasks.splice(i, 1);
-        else tasks[i].done = !tasks[i].done;
-        triggerHaptic("light");
-        commit();
+        const t = tasks.find((x) => x.id === row.dataset.id);
+        if (!t || e.target.closest("[data-drag]")) return;
+        if (e.target.closest("[data-remove]")) return askRemoveTask(key, t.id);
+        if (e.target.closest("[data-toggle]")) {
+          t.done = !t.done;
+          triggerHaptic("light");
+          return commit(true);
+        }
+        openTaskModal(key, t.id);
       };
     });
+    enableTaskDrag(box.querySelector(".steps-list"), key);
+
     const carry = box.querySelector("#btnCarry");
     if (carry) carry.onclick = () => {
-      const moved = [];
       Object.keys(state.days).filter((k) => k < key).forEach((k) => {
-        moved.push(...state.days[k].filter((t) => !t.done));
-        state.days[k] = state.days[k].filter((t) => t.done);
+        const old = dayTasks(k);
+        tasks.push(...old.filter((t) => !t.done));
+        state.days[k] = old.filter((t) => t.done);
       });
-      state.days[key] = [...tasks, ...moved];
-      commit();
+      commit(true);
     };
   }
+
 
   document.getElementById("inspectorCloseArea").onclick = closeInspectorOnMobile;
 
@@ -1296,6 +1467,10 @@
       document.body.innerHTML = '<p style="padding:32px;text-align:center">Не удалось загрузить данные из облака. Они не изменены. Закрой приложение и открой снова.</p>';
       return;
     }
+    window.addEventListener("pagehide", () => {
+      writeLocal(state);
+      if (saveQueueTimer) { clearTimeout(saveQueueTimer); persist(state); }
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && saveQueueTimer) { clearTimeout(saveQueueTimer); persist(state); }
     });
